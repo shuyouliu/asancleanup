@@ -4,7 +4,7 @@
 
 纯 Win32 + Direct2D 手写界面，MinGW 静态编译成单个 exe（451 KB），**无第三方库、无网络请求、无广告、无后台常驻**。整个程序的逻辑就是"列举 → 排序 → 给你看 → 你决定"。
 
-![启动项](docs/screenshots/startup.png)
+![启动项：每一项都说明用途](docs/promo/startup.gif)
 
 ## 三个页面
 
@@ -106,6 +106,7 @@ win32/src/
   util.cpp             路径、格式化、回收站、提权等
 win32/res/             图标、清单、资源脚本
 docs/screenshots/      README 用截图
+docs/promo/            推广素材（实机截图、动图、文案）
 tools/                 开发期小工具（截图、点击、只读占用扫描）
 ```
 

@@ -7,9 +7,7 @@ win32/obj/
 *.res
 
 # ---- 运行时生成 ----
-win32/bin/AsanCleanup.ini
-win32/bin/data/
-win32/bin/AsanCleanup.exe
+win32/bin/
 *.log
 
 # ---- 开发期截图与扫描结果（临时，不入库）----

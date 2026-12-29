@@ -38,12 +38,14 @@ struct DupJob {
     volatile LONG64 bytes = 0;
     volatile LONG64 hashDone = 0;
     volatile LONG64 hashTotal = 0;
+    volatile LONG64 hashNext = 0;     // 哈希阶段的共享游标
+    int minMB = 0;                // 本次实际生效的最小体积
     wchar_t phase[128] = { 0 };
 };
 
 static DupJob* g_job = nullptr;
 static std::vector<DupGroup> g_groups;
-static std::wstring g_root;
+static std::vector<std::wstring> g_roots;      // 本次扫描的根（整机时是所有固定分区）
 static bool  g_busy = false;
 static DWORD g_start = 0;
 static float g_scroll = 0;
@@ -95,10 +97,80 @@ static bool TypeMatch(const std::wstring& path, int filter)
     return cat == want;
 }
 
+// 整机扫描时只跳过明显与"用户数据重复"无关的目录和系统大文件
+static std::vector<std::wstring> FixedDrives()
+{
+    std::vector<std::wstring> out;
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i)
+    {
+        if (!(mask & (1u << i))) continue;
+        std::wstring d(1, (wchar_t)(L'A' + i));
+        d += L":\\";
+        if (GetDriveTypeW(d.c_str()) == DRIVE_FIXED) out.push_back(d);
+    }
+    return out;
+}
+
+static std::vector<std::wstring> ScopeRoots()
+{
+    std::vector<std::wstring> drv = FixedDrives();
+    if (g_cfg.dupScope == -1)
+    {
+        if (!g_cfg.dupRoot.empty() && DirExists(g_cfg.dupRoot))
+            return std::vector<std::wstring>{ g_cfg.dupRoot };
+        return drv;
+    }
+    if (g_cfg.dupScope >= 1 && g_cfg.dupScope <= (int)drv.size())
+        return std::vector<std::wstring>{ drv[g_cfg.dupScope - 1] };
+    return drv;   // 0 = 整台电脑
+}
+
+static std::wstring ScopeLabel()
+{
+    if (g_cfg.dupScope == -1 && !g_cfg.dupRoot.empty()) return ShortPath(g_cfg.dupRoot);
+    std::vector<std::wstring> drv = FixedDrives();
+    if (g_cfg.dupScope >= 1 && g_cfg.dupScope <= (int)drv.size())
+        return drv[g_cfg.dupScope - 1] + L" 整个分区";
+    std::wstring s = L"整台电脑";
+    if (!drv.empty())
+    {
+        s += L"（";
+        for (size_t i = 0; i < drv.size(); ++i)
+        {
+            if (i) s += L" ";
+            s += drv[i].substr(0, 2);
+        }
+        s += L"）";
+    }
+    return s;
+}
+
+static bool SkipDirName(const std::wstring& name)
+{
+    // 这些目录里的"重复"大多是程序自己故意放的副本，删了会把软件弄坏
+    static const wchar_t* skip[] = { L"Windows", L"$Recycle.Bin", L"System Volume Information",
+                                     L"Recovery", L"WinSxS", L"Program Files",
+                                     L"Program Files (x86)", L"ProgramData", L"PerfLogs",
+                                     L"MSOCache", L"Windows.old", nullptr };
+    for (int i = 0; skip[i]; ++i)
+        if (_wcsicmp(name.c_str(), skip[i]) == 0) return true;
+    return false;
+}
+
+static bool SkipFileName(const std::wstring& name)
+{
+    static const wchar_t* skip[] = { L"pagefile.sys", L"hiberfil.sys", L"swapfile.sys",
+                                     L"DumpStack.log.tmp", nullptr };
+    for (int i = 0; skip[i]; ++i)
+        if (_wcsicmp(name.c_str(), skip[i]) == 0) return true;
+    return false;
+}
+
 static void EnumDir(DupJob* job, const std::wstring& dir, long long minSize, int typeFilter, int depth)
 {
     if (job->cancel || depth > 64) return;
-    if (job->scanned > 800000) return;
+    if (job->scanned > 4000000) return;   // 整机扫也不会无限吃内存
 
     std::wstring pattern = dir;
     if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
@@ -117,12 +189,14 @@ static void EnumDir(DupJob* job, const std::wstring& dir, long long minSize, int
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
         {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (g_cfg.dupSkipSys && SkipDirName(fd.cFileName)) continue;
             EnumDir(job, full, minSize, typeFilter, depth + 1);
             continue;
         }
         long long sz = ((long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
         if (sz < minSize || sz <= 0) continue;
         if (!TypeMatch(full, typeFilter)) continue;
+        if (g_cfg.dupSkipSys && SkipFileName(fd.cFileName)) continue;
 
         Cand c;
         c.path = full;
@@ -172,7 +246,7 @@ static DWORD WINAPI HashWorker(LPVOID p)
     for (;;)
     {
         if (job->cancel) break;
-        LONG64 i = InterlockedIncrement64(&ctx->next) - 1;
+        LONG64 i = InterlockedIncrement64(&job->hashNext) - 1;   // 所有线程共用一个游标
         if (i >= (LONG64)job->cands.size()) break;
         Cand& c = job->cands[(size_t)i];
         uint64_t hv = 0;
@@ -188,7 +262,12 @@ static DWORD WINAPI DupThread(LPVOID p)
     DupJob* job = (DupJob*)p;
     lstrcpynW(job->phase, L"正在枚举文件…", 120);
     job->stage = 0;
-    EnumDir(job, g_root, (long long)g_cfg.dupMinMB * 1024 * 1024, g_cfg.dupType, 0);
+    long long minSize = (long long)job->minMB * 1024 * 1024;
+    for (size_t i = 0; i < g_roots.size(); ++i)
+    {
+        if (job->cancel) break;
+        EnumDir(job, g_roots[i], minSize, g_cfg.dupType, 0);
+    }
 
     if (!job->cancel)
     {
@@ -271,13 +350,18 @@ static DWORD WINAPI DupThread(LPVOID p)
 void DupStartScan()
 {
     if (g_busy) return;
-    if (g_root.empty() || !DirExists(g_root))
+    g_roots = ScopeRoots();
+    if (g_roots.empty())
     {
-        Toast(L"先选一个要检查的文件夹");
+        Toast(L"没有找到可扫描的分区");
         return;
     }
     if (g_job) { delete g_job; g_job = nullptr; }
     g_job = new DupJob();
+    // 整台电脑 + 「全部体积」会把几十万个碎文件都拉去校验，得好几十分钟，没意义；
+    // 这种情况自动从 1 MB 起算，并在标题上说明。
+    g_job->minMB = g_cfg.dupMinMB;
+    if (g_cfg.dupScope == 0 && g_job->minMB == 0) g_job->minMB = 1;
     g_groups.clear();
     g_rows.clear();
     g_scroll = 0;
@@ -326,11 +410,37 @@ void DupLayout()
 
     g_rootBox = D2D1::RectF(left, row1 + 1, right - 256, row1 + 35);
 
+    // 第二行：扫哪里（整台电脑 / 单个分区 / 自定义目录）+ 是否跳过系统目录
     g_chips.clear();
     g_chipIds.clear();
     g_chipKind.clear();
+    float row2y = row2 + 2;
+    float sx = left + TextWidthOf(FT_SMALL, L"扫描范围") + 10;
+    {
+        std::vector<std::wstring> drv = FixedDrives();
+        std::wstring label = L"整台电脑";
+        int w = TextWidthOf(FT_SMALL, label) + 24;
+        g_chips.push_back(D2D1::RectF(sx, row2y, sx + w, row2y + 28));
+        g_chipIds.push_back(0);
+        g_chipKind.push_back(2);
+        sx += w + 6;
+        for (size_t i = 0; i < drv.size(); ++i)
+        {
+            std::wstring dn = drv[i].substr(0, 2);
+            w = TextWidthOf(FT_SMALL, dn) + 24;
+            g_chips.push_back(D2D1::RectF(sx, row2y, sx + w, row2y + 28));
+            g_chipIds.push_back((int)i + 1);
+            g_chipKind.push_back(2);
+            sx += w + 6;
+        }
+        w = TextWidthOf(FT_SMALL, L"跳过系统与程序目录") + 24;
+        g_chips.push_back(D2D1::RectF(sx + 18, row2y, sx + 18 + w, row2y + 28));
+        g_chipIds.push_back(1);
+        g_chipKind.push_back(3);
+    }
+
     float x = left + TextWidthOf(FT_SMALL, L"最小体积") + 10;
-    float y = row2 + 2;
+    float y = row2 + 44;
     for (int i = 0; i < 4; ++i)
     {
         int w = TextWidthOf(FT_SMALL, kMinNames[i]) + 24;
@@ -349,7 +459,7 @@ void DupLayout()
         x += w + 6;
     }
 
-    g_list = D2D1::RectF(left, row2 + 42, right, g_content.bottom - 52);
+    g_list = D2D1::RectF(left, y + 42, right, g_content.bottom - 52);
     g_track = D2D1::RectF(right - 10, g_list.top + 4, right - 2, g_list.bottom - 4);
 }
 
@@ -398,7 +508,7 @@ void DupPaint(ID2D1RenderTarget* rt)
     {
         long long scanned = g_job->scanned;
         long long bytes = g_job->bytes;
-        swprintf(sub, 512, L"%ls · 已扫 %ls 个文件 · %ls", g_job->phase,
+        swprintf(sub, 512, L"%ls · 候选 %ls 个 · %ls 待比", g_job->phase,
                  FmtInt(scanned).c_str(), FmtSize(bytes).c_str());
     }
     else if (!g_groups.empty())
@@ -416,26 +526,52 @@ void DupPaint(ID2D1RenderTarget* rt)
 
     for (auto& b : g_btns) DrawBtn(rt, b, g_hoverBtn == b.id);
 
-    // 路径框
+    // 路径框：显示当前扫描范围
     FillRRect(rt, g_rootBox, 8.0f, g_th.field);
     StrokeRRect(rt, g_rootBox, 8.0f, g_th.lineSoft);
     DrawText(rt, D2D1::RectF(g_rootBox.left + 12, g_rootBox.top, g_rootBox.right - 12, g_rootBox.bottom),
-             g_root.empty() ? L"还没有选择文件夹" : ShortPath(g_root), FT_SMALL,
-             g_root.empty() ? g_th.fg3 : g_th.fg2, AL_LEFT);
+             ScopeLabel(), FT_SMALL, g_th.fg2, AL_LEFT);
 
-    // 选项
-    DrawText(rt, D2D1::RectF(g_content.left, g_content.top + kHeaderH + 44, g_content.left + 60,
+    // 第二行：扫描范围
+    DrawText(rt, D2D1::RectF(g_content.left, g_content.top + kHeaderH + 44, g_content.left + 64,
                              g_content.top + kHeaderH + 72),
+             L"扫描范围", FT_SMALL, g_th.fg3, AL_LEFT);
+    // 第三行：体积与类型
+    DrawText(rt, D2D1::RectF(g_content.left, g_content.top + kHeaderH + 86, g_content.left + 60,
+                             g_content.top + kHeaderH + 114),
              L"最小体积", FT_SMALL, g_th.fg3, AL_LEFT);
     for (size_t i = 0; i < g_chips.size(); ++i)
     {
-        bool on = (g_chipKind[i] == 0) ? (g_cfg.dupMinMB == g_chipIds[i])
-                                       : (g_cfg.dupType == g_chipIds[i]);
+        bool on = false;
+        std::wstring label;
+        if (g_chipKind[i] == 0)
+        {
+            on = (g_cfg.dupMinMB == g_chipIds[i]);
+            label = kMinNames[0];
+            for (int k = 0; k < 4; ++k) if (kMinValues[k] == g_chipIds[i]) label = kMinNames[k];
+        }
+        else if (g_chipKind[i] == 1)
+        {
+            on = (g_cfg.dupType == g_chipIds[i]);
+            label = kTypeNames[(g_chipIds[i] >= 0 && g_chipIds[i] < 6) ? g_chipIds[i] : 0];
+        }
+        else if (g_chipKind[i] == 2)
+        {
+            on = (g_cfg.dupScope == g_chipIds[i]);
+            if (g_chipIds[i] == 0) label = L"整台电脑";
+            else
+            {
+                std::vector<std::wstring> drv = FixedDrives();
+                int di = g_chipIds[i] - 1;
+                label = (di >= 0 && di < (int)drv.size()) ? drv[di].substr(0, 2) : L"?";
+            }
+        }
+        else { on = (g_cfg.dupSkipSys != 0); label = L"跳过系统与程序目录"; }
+
         D2D1_RECT_F r = g_chips[i];
         FillRRect(rt, r, 14.0f, on ? g_th.accentDim : g_th.panel);
         if (!on) StrokeRRect(rt, r, 14.0f, g_th.lineSoft);
-        DrawText(rt, r, g_chipKind[i] == 0 ? kMinNames[i] : kTypeNames[g_chipIds[i]],
-                 FT_SMALL, on ? g_th.accent : g_th.fg2, AL_CENTER);
+        DrawText(rt, r, label, FT_SMALL, on ? g_th.accent : g_th.fg2, AL_CENTER);
     }
 
     // 结果
@@ -462,10 +598,18 @@ void DupPaint(ID2D1RenderTarget* rt)
         }
         else if (g_job)
         {
-            swprintf(line, 256, L"已枚举 %ls 个文件 · %ls",
+            swprintf(line, 256, L"已找到 %ls 个候选文件 · %ls",
                      FmtInt(g_job->scanned).c_str(), FmtSize(g_job->bytes).c_str());
             DrawText(rt, D2D1::RectF(card.left + 60, card.top + 184, card.right - 60, card.top + 210),
                      line, FT_SMALL, g_th.fg2, AL_CENTER);
+        }
+        if (g_job && g_job->minMB != g_cfg.dupMinMB)
+        {
+            wchar_t note[256];
+            swprintf(note, 256, L"整台电脑扫描时自动跳过 %d MB 以下的碎文件；勾着「跳过系统与程序目录」时，"
+                                L"Windows、Program Files、ProgramData、Windows.old 这些位置不参与比较。", g_job->minMB);
+            DrawText(rt, D2D1::RectF(card.left + 60, card.top + 240, card.right - 60, card.top + 266),
+                     note, FT_TINY, g_th.fg3, AL_CENTER);
         }
         return;
     }
@@ -475,7 +619,7 @@ void DupPaint(ID2D1RenderTarget* rt)
 
     if (g_groups.empty())
     {
-        DrawText(rt, g_list, L"没有发现重复文件。选个文件夹，点右上角「开始查找」。", FT_BODY, g_th.fg3, AL_CENTER);
+        DrawText(rt, g_list, L"还没有结果。选好扫描范围，点右上角「开始查找」。", FT_BODY, g_th.fg3, AL_CENTER);
         return;
     }
 
@@ -688,7 +832,7 @@ bool DupClick(float x, float y, bool right)
                 std::wstring dir;
                 if (PickFolder(g_hwnd, L"选择要检查重复文件的文件夹", &dir))
                 {
-                    g_root = dir;
+                    g_cfg.dupScope = -1;
                     g_cfg.dupRoot = dir;
                     g_groups.clear();
                     g_rows.clear();
@@ -703,7 +847,9 @@ bool DupClick(float x, float y, bool right)
         if (InRect(g_chips[i], x, y))
         {
             if (g_chipKind[i] == 0) g_cfg.dupMinMB = g_chipIds[i];
-            else g_cfg.dupType = g_chipIds[i];
+            else if (g_chipKind[i] == 1) g_cfg.dupType = g_chipIds[i];
+            else if (g_chipKind[i] == 2) g_cfg.dupScope = g_chipIds[i];
+            else g_cfg.dupSkipSys = g_cfg.dupSkipSys ? 0 : 1;
             return true;
         }
     }
@@ -824,11 +970,9 @@ bool DupKey(int vk, bool ctrl, bool shift)
 
 void DupActivate()
 {
-    if (g_root.empty())
-    {
-        g_root = g_cfg.dupRoot;
-        if (g_root.empty() || !DirExists(g_root)) g_root = ShellFolder(CSIDL_MYDOCUMENTS);
-    }
+    // 默认整台电脑；之前选过自定义目录就沿用，目录没了则退回整机
+    if (g_cfg.dupScope == -1 && (g_cfg.dupRoot.empty() || !DirExists(g_cfg.dupRoot)))
+        g_cfg.dupScope = 0;
 }
 
 void DupTick()

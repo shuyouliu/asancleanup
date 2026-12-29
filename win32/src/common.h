@@ -26,7 +26,7 @@
 // ------------------------------------------------------------------ 产品标识
 constexpr wchar_t kAppName[]    = L"阿三清理";
 constexpr wchar_t kAppSlug[]    = L"AsanCleanup";
-constexpr wchar_t kAppVersion[] = L"1.0.0";
+constexpr wchar_t kAppVersion[] = L"1.1.0";
 constexpr wchar_t kWndClass[]   = L"AsanCleanupWnd";
 
 constexpr int kSideW      = 212;   // 左侧导航栏宽（DIP）
@@ -100,6 +100,8 @@ struct Config {
     std::wstring dupRoot;       // 重复文件页上次扫描的根
     int dupMinMB  = 1;
     int dupType   = 0;          // 0 全部 1 图片 2 视频 3 文档 4 音频 5 压缩包
+    int dupScope  = 0;          // 0 整台电脑 1..N 指定分区 -1 自定义文件夹
+    int dupSkipSys = 1;         // 跳过 Windows / 回收站 / 系统卷信息等目录
 };
 extern Config g_cfg;
 void        ConfigLoad();

@@ -97,6 +97,8 @@ void ConfigLoad()
         else if (k == L"dupRoot") g_cfg.dupRoot = v;
         else if (k == L"dupMinMB") g_cfg.dupMinMB = num();
         else if (k == L"dupType") g_cfg.dupType = num();
+        else if (k == L"dupScope") g_cfg.dupScope = num();
+        else if (k == L"dupSkipSys") g_cfg.dupSkipSys = num();
     }
     if (g_cfg.page < 0 || g_cfg.page > 2) g_cfg.page = 0;
     if (g_cfg.w < 900) g_cfg.w = 1320;
@@ -111,10 +113,11 @@ void ConfigSave()
              L"[ui]\npage=%d\ntheme=%d\nx=%d\ny=%d\nw=%d\nh=%d\nmaximized=%d\n"
              L"[startup]\nshowServices=%d\nstartupFilter=%d\n"
              L"[disk]\ndiskRoot=%ls\n"
-             L"[dup]\ndupRoot=%ls\ndupMinMB=%d\ndupType=%d\n",
+             L"[dup]\ndupRoot=%ls\ndupMinMB=%d\ndupType=%d\ndupScope=%d\ndupSkipSys=%d\n",
              g_cfg.page, g_cfg.theme, g_cfg.x, g_cfg.y, g_cfg.w, g_cfg.h, g_cfg.maximized,
              g_cfg.showServices, g_cfg.startupFilter,
-             g_cfg.diskRoot.c_str(), g_cfg.dupRoot.c_str(), g_cfg.dupMinMB, g_cfg.dupType);
+             g_cfg.diskRoot.c_str(), g_cfg.dupRoot.c_str(), g_cfg.dupMinMB, g_cfg.dupType,
+             g_cfg.dupScope, g_cfg.dupSkipSys);
     out = buf;
     FileWriteAll(ConfigPath(), WideToUtf8(out));
 }

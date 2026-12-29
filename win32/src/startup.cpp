@@ -4,6 +4,8 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <winsvc.h>
+#include <tlhelp32.h>
+#include <shlwapi.h>
 #include <cstdio>
 #include <algorithm>
 
@@ -31,6 +33,9 @@ struct SItem {
     bool needsAdmin = false;
     bool backupOnly = false;     // 是我们移出的，可以从备份里恢复
     bool selected  = false;
+    bool running   = false;      // 相关的进程/服务现在是否在跑
+    std::wstring descr;          // 这是干什么的
+    int  advice    = 0;          // 0 看需求 / 1 可移出 / 2 建议保留 / 3 系统级慎动
 };
 
 struct BRec {
@@ -59,6 +64,8 @@ static std::vector<D2D1_RECT_F> g_chips;
 static std::vector<std::wstring> g_chipNames;
 static std::vector<D2D1_RECT_F> g_rowActs;   // 与可见行一一对应
 static std::vector<int>        g_rowIdx;
+static int   g_focusRow = -1;               // 详情条正在说明哪一行
+static D2D1_RECT_F g_detail{};
 
 // ------------------------------------------------------------------ 备份文件
 static std::wstring BakPath()
@@ -222,6 +229,198 @@ static bool ResolveLnk(const std::wstring& lnk, std::wstring* target, std::wstri
 }
 
 // ------------------------------------------------------------------ 扫描
+// ------------------------------------------------------ 这是干什么的 / 能不能移出
+// 内置一份常见程序的说明表：名字里含 key，就用这句说明和建议
+struct KEntry { const wchar_t* key; const wchar_t* what; int advice; };
+
+// advice: 1 可以移出  2 建议保留  3 系统级，慎动  0 看需求
+static const KEntry kKnow[] = {
+    { L"kepserverex", L"KEPServerEX 工业通讯服务，给上位机/PLC 做 OPC 数据采集。查数、连设备都要它。", 2 },
+    { L"kepserver",   L"KEPServerEX 工业通讯服务，给上位机/PLC 做 OPC 数据采集。", 2 },
+    { L"kepware",     L"Kepware 工业通讯组件，工程机常驻。", 2 },
+    { L"atrust",      L"深信服零信任 VPN 客户端，连公司内网才需要。", 0 },
+    { L"sangfor",     L"深信服相关组件，连公司内网才需要。", 0 },
+    { L"awesun",      L"向日葵远程控制，需要远程办公就留着。", 0 },
+    { L"sunlogin",    L"向日葵远程控制，需要远程办公就留着。", 0 },
+    { L"gameviewer",  L"游戏远程串流服务，不串流时可以移出。", 1 },
+    { L"flexnet",     L"FlexNet 授权服务，工业软件/CAD 的许可证管理，用那些软件就得留。", 2 },
+    { L"lmadmin",     L"FlexNet 授权管理端，许可证服务器。", 2 },
+    { L"eaio_service",L"网易/EA 类游戏反作弊或加速的常驻服务，不玩对应游戏可移出。", 1 },
+    { L"securityhealth", L"Windows 安全中心托盘程序，建议保留。", 3 },
+    { L"onedrive",    L"微软 OneDrive 网盘同步，不用就移出。", 1 },
+    { L"jusched",     L"Java 更新检查程序，可移出，需要时手动更新。", 1 },
+    { L"sunjavaupdate", L"Java 更新检查程序，可移出。", 1 },
+    { L"intelgraphics", L"Intel 显卡控制面板，一般保留。", 2 },
+    { L"igfxtray",    L"Intel 显卡托盘图标，可移出。", 1 },
+    { L"realtek",     L"声卡/网卡驱动配套程序，建议保留。", 2 },
+    { L"nvidia",      L"NVIDIA 显卡相关组件，建议保留。", 2 },
+    { L"doubao",      L"豆包客户端，自启只是为了快一点，可以移出后手动打开。", 1 },
+    { L"wechat",      L"微信，自启非必需，可移出后手动打开。", 1 },
+    { L"weixin",      L"微信，自启非必需。", 1 },
+    { L"dingtalk",    L"钉钉，自启非必需。", 1 },
+    { L"feishu",      L"飞书，自启非必需。", 1 },
+    { L"lark",        L"飞书，自启非必需。", 1 },
+    { L"qq",          L"QQ 相关组件，自启非必需。", 1 },
+    { L"steam",       L"Steam 游戏平台，自启非必需。", 1 },
+    { L"epicgames",   L"Epic 游戏平台，自启非必需。", 1 },
+    { L"vmware",      L"VMware 虚拟机网络/授权服务，不用虚拟机可移出。", 0 },
+    { L"virtualbox",  L"VirtualBox 虚拟机驱动服务，不用虚拟机可移出。", 0 },
+    { L"docker",      L"Docker 容器后台，不用容器可移出。", 0 },
+    { L"wsl",         L"WSL 子系统相关组件，不用 Linux 子系统可移出。", 0 },
+    { L"mysql",       L"MySQL 数据库服务，有项目在用就保留。", 2 },
+    { L"postgres",    L"PostgreSQL 数据库服务，有项目在用就保留。", 2 },
+    { L"sqlserver",   L"SQL Server 数据库服务，有项目在用就保留。", 2 },
+    { L"tomcat",      L"Tomcat Web 服务，有项目在用就保留。", 2 },
+    { L"nginx",       L"Nginx Web 服务，有项目在用就保留。", 2 },
+    { L"clash",       L"代理客户端，需要时才开。", 1 },
+    { L"v2ray",       L"代理客户端，需要时才开。", 1 },
+    { L"singbox",     L"代理客户端，需要时才开。", 1 },
+    { L"update",      L"某个软件的自动更新程序，移出不影响软件本身，需要时手动更新。", 1 },
+    { L"updater",     L"某个软件的自动更新程序，移出不影响软件本身。", 1 },
+    { L"hvigor",      L"鸿蒙 DevEco 构建守护进程，不开发鸿蒙可移出。", 1 },
+    { L"deveco",      L"鸿蒙 DevEco Studio 相关组件。", 0 },
+    { L"jetbrains",   L"JetBrains 工具箱/授权服务，不用 IDE 时可移出。", 0 },
+    { L"qoder",       L"Qoder 编辑器相关组件。", 0 },
+    { L"powertoys",   L"微软 PowerToys 工具集，自启非必需。", 1 },
+    { L"acrobat",     L"Adobe Acrobat 更新/助手，可移出。", 1 },
+    { L"adobe",       L"Adobe 相关组件，多为更新助手，可移出。", 1 },
+    { L"baidunetdisk",L"百度网盘，自启非必需。", 1 },
+    { L"aliyundrive", L"阿里云盘，自启非必需。", 1 },
+    { L"thunder",     L"迅雷下载，自启非必需。", 1 },
+    { L"wps",         L"WPS 办公组件，自启非必需。", 1 },
+    { L"office",      L"Office 相关组件，自启非必需。", 1 },
+    { L"teams",       L"Teams，自启非必需。", 1 },
+    { L"zoom",        L"Zoom，自启非必需。", 1 },
+};
+
+static std::vector<std::wstring> g_procs;
+
+static void LoadProcs()
+{
+    g_procs.clear();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe))
+    {
+        do
+        {
+            std::wstring n = Lower(pe.szExeFile);
+            if (!n.empty()) g_procs.push_back(n);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
+static bool ProcRunning(const std::wstring& exe)
+{
+    if (exe.empty()) return false;
+    size_t p = exe.find_last_of(L'\\');
+    std::wstring base = Lower(p == std::wstring::npos ? exe : exe.substr(p + 1));
+    if (base.empty()) return false;
+    for (auto& n : g_procs) if (n == base) return true;
+    return false;
+}
+
+static bool ServiceRunning(const std::wstring& name)
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    bool on = false;
+    SC_HANDLE s = OpenServiceW(scm, name.c_str(), SERVICE_QUERY_STATUS);
+    if (s)
+    {
+        SERVICE_STATUS_PROCESS st;
+        DWORD need = 0;
+        if (QueryServiceStatusEx(s, SC_STATUS_PROCESS_INFO, (LPBYTE)&st, sizeof(st), &need))
+            on = (st.dwCurrentState == SERVICE_RUNNING || st.dwCurrentState == SERVICE_START_PENDING);
+        CloseServiceHandle(s);
+    }
+    CloseServiceHandle(scm);
+    return on;
+}
+
+// "@%SystemRoot%\system32\xxx.dll,-100" 这种资源串要解一下才能给人看
+static std::wstring ResolveIndirect(const std::wstring& s)
+{
+    if (s.empty()) return s;
+    if (s[0] != L'@') return s;
+    wchar_t buf[1024] = { 0 };
+    if (SUCCEEDED(SHLoadIndirectString(s.c_str(), buf, 1024, nullptr))) return Trim(buf);
+    return std::wstring();
+}
+
+static std::wstring ServiceDescr(const std::wstring& name)
+{
+    std::wstring sub = L"SYSTEM\\CurrentControlSet\\Services\\" + name;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return std::wstring();
+    wchar_t buf[2048] = { 0 };
+    DWORD cb = sizeof(buf), type = 0;
+    std::wstring out;
+    if (RegQueryValueExW(k, L"Description", nullptr, &type, (BYTE*)buf, &cb) == ERROR_SUCCESS && cb > 2)
+        out = ResolveIndirect(Trim(buf));
+    RegCloseKey(k);
+    return out;
+}
+
+static void DescribeAll()
+{
+    LoadProcs();
+    for (auto& it : g_items)
+    {
+        // 1) 现在在不在跑
+        if (it.kind == SK_SERVICE)
+            it.running = it.backupOnly ? false : ServiceRunning(it.svcName);
+        else
+            it.running = it.backupOnly ? false : ProcRunning(it.exe);
+
+        // 2) 内置说明表
+        std::wstring hay = Lower(it.name + L"|" + it.valueName + L"|" + it.svcName + L"|" + it.exe);
+        for (int i = 0; i < (int)(sizeof(kKnow) / sizeof(kKnow[0])); ++i)
+        {
+            if (hay.find(kKnow[i].key) == std::wstring::npos) continue;
+            it.descr = kKnow[i].what;
+            it.advice = kKnow[i].advice;
+            break;
+        }
+
+        // 3) 服务/任务自带的官方说明，补在后面（只要中文的，英文原文照抄反而看不懂）
+        if (it.kind == SK_SERVICE)
+        {
+            std::wstring d = ServiceDescr(it.svcName);
+            bool cjk = false;
+            for (wchar_t ch : d) if (ch >= 0x4E00 && ch <= 0x9FFF) { cjk = true; break; }
+            if (cjk && !d.empty())
+            {
+                if (it.descr.empty()) it.descr = d;
+                else if (it.descr.find(d) == std::wstring::npos && d.size() < 120)
+                    it.descr += L"（" + d + L"）";
+            }
+        }
+
+        // 4) 还是没有，就用文件自身的产品描述
+        if (it.descr.empty() && !it.exe.empty() && FileExists(it.exe))
+            it.descr = ExeDescription(it.exe);
+
+        if (it.descr.empty())
+        {
+            switch (it.kind)
+            {
+            case SK_RUN:     it.descr = L"写在这两个 Run 键里的程序，登录 Windows 时自动启动。"; break;
+            case SK_FOLDER:  it.descr = L"启动文件夹里的快捷方式，登录 Windows 时自动运行。"; break;
+            case SK_TASK:    it.descr = L"计划任务，在用户登录或系统开机时触发。"; break;
+            case SK_SERVICE: it.descr = L"随系统自动启动的后台服务，没有界面。"; break;
+            }
+        }
+
+        // 5) 文件都没了，直接建议清掉
+        if (!it.exists && !it.backupOnly) it.advice = 1;
+    }
+}
+
 static void AddItem(SItem&& it)
 {
     it.id = ItemId(it);
@@ -383,6 +582,8 @@ static void ScanTasksDir(const std::wstring& dir, const std::wstring& prefix)
         it.source = L"计划任务 · " + rel;
         it.exists = FileExists(it.exe);
         it.needsAdmin = true;
+        std::wstring td;
+        if (XmlField(xml, L"Description", &td)) it.descr = Trim(td);
         std::wstring en;
         it.enabled = !(XmlField(xml, L"Enabled", &en) && Trim(en) == L"false");
         AddItem(std::move(it));
@@ -530,8 +731,11 @@ void StartupScan()
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
 
+    DescribeAll();
+
     g_selCount = 0;
     g_scroll = 0;
+    g_focusRow = -1;
     wchar_t buf[256];
     int invalid = 0;
     for (auto& it : g_items) if (!it.exists) ++invalid;
@@ -957,8 +1161,9 @@ void StartupLayout()
         x += w + 8;
     }
 
-    g_list = D2D1::RectF(left, chipY + 44, right, g_content.bottom - 54);
+    g_list = D2D1::RectF(left, chipY + 44, right, g_content.bottom - 160);
     g_track = D2D1::RectF(right - 10, g_list.top + 40, right - 2, g_list.bottom - 4);
+    g_detail = D2D1::RectF(left, g_content.bottom - 152, right, g_content.bottom - 58);
 
     float botY = g_content.bottom - 40;
     g_botBtns.clear();
@@ -993,6 +1198,28 @@ void StartupLayout()
 }
 
 // ------------------------------------------------------------------ 绘制
+static const wchar_t* AdviceWord(int a)
+{
+    switch (a)
+    {
+    case 1: return L"可移出";
+    case 2: return L"建议保留";
+    case 3: return L"系统级慎动";
+    }
+    return L"看需求";
+}
+
+static D2D1_COLOR_F AdviceColor(int a)
+{
+    switch (a)
+    {
+    case 1: return g_th.ok;
+    case 2: return g_th.accent;
+    case 3: return g_th.warn;
+    }
+    return g_th.fg2;
+}
+
 static void PaintRow(ID2D1RenderTarget* rt, const SItem& it, const D2D1_RECT_F& r, bool hover,
                      bool hoverAction)
 {
@@ -1005,9 +1232,17 @@ static void PaintRow(ID2D1RenderTarget* rt, const SItem& it, const D2D1_RECT_F& 
     DrawCheck(rt, chk, it.selected, hover);
 
     float nameX = r.left + 44;
-    float nameW = w * 0.30f;
+    float nameW = w * 0.28f;
     D2D1_COLOR_F nameCol = it.backupOnly ? g_th.fg2 : g_th.fg;
     DrawText(rt, D2D1::RectF(nameX, r.top + 7, nameX + nameW, r.top + 27), it.name, FT_BODYB, nameCol, AL_LEFT);
+
+    // 建议色点：绿=可移出，蓝=建议保留，橙=系统级慎动，灰=看需求
+    {
+        D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(nameX + nameW + 6, r.top + 17), 4.0f, 4.0f);
+        ID2D1SolidColorBrush* br = nullptr;
+        rt->CreateSolidColorBrush(AdviceColor(it.advice), &br);
+        if (br) { rt->FillEllipse(dot, br); br->Release(); }
+    }
 
     std::wstring sub;
     if (!it.publisher.empty()) sub = it.publisher;
@@ -1017,19 +1252,20 @@ static void PaintRow(ID2D1RenderTarget* rt, const SItem& it, const D2D1_RECT_F& 
     if (!it.exists) sub = L"文件已不存在 · " + sub;
     DrawText(rt, D2D1::RectF(nameX, r.top + 26, nameX + nameW, r.top + 44), sub, FT_TINY, subCol, AL_LEFT);
 
-    float srcX = nameX + nameW + 10;
-    float srcW = w * 0.20f;
+    float srcX = nameX + nameW + 20;
+    float srcW = w * 0.22f;
     DrawText(rt, D2D1::RectF(srcX, r.top + 7, srcX + srcW, r.top + 25), it.source, FT_SMALL, g_th.fg2, AL_LEFT);
-    std::wstring tag;
-    if (it.backupOnly) tag = L"已移出";
-    else if (!it.exists) tag = L"已失效";
-    else if (!it.enabled) tag = L"已禁用";
-    else if (it.needsAdmin) tag = L"系统级";
-    else tag = L"开机启动";
+    std::wstring status;
+    if (it.backupOnly) status = L"已移出";
+    else if (!it.exists) status = L"已失效";
+    else if (!it.enabled) status = L"已禁用";
+    else if (it.running) status = L"正在运行";
+    else status = L"未运行";
+    std::wstring tag = std::wstring(AdviceWord(it.advice)) + L" · " + status;
     D2D1_COLOR_F tagCol = it.backupOnly ? g_th.accent
                         : !it.exists  ? g_th.warn
-                        : it.needsAdmin ? g_th.fg3
-                        : g_th.fg2;
+                        : it.advice == 1 ? g_th.ok
+                        : g_th.fg3;
     DrawText(rt, D2D1::RectF(srcX, r.top + 25, srcX + srcW, r.top + 43), tag, FT_TINY, tagCol, AL_LEFT);
 
     float cmdX = srcX + srcW + 8;
@@ -1119,6 +1355,42 @@ void StartupPaint(ID2D1RenderTarget* rt)
     }
 
     DrawVScroll(rt, g_track, contentH, viewH, g_scroll, g_dragScroll);
+
+    // 说明条：这一项是做什么的、能不能移出
+    DrawCard(rt, g_detail, 10.0f);
+    const SItem* f = nullptr;
+    if (g_focusRow >= 0 && g_focusRow < (int)g_view.size()) f = &g_items[g_view[g_focusRow]];
+    else if (g_hoverRow >= 0 && g_hoverRow < (int)g_view.size()) f = &g_items[g_view[g_hoverRow]];
+
+    if (!f)
+    {
+        DrawText(rt, D2D1::RectF(g_detail.left + 16, g_detail.top, g_detail.right - 16, g_detail.bottom),
+                 L"把鼠标停在某一项上，这里会说明它是做什么用的、建议留下还是移出。所有移出操作都会先备份，随时可以恢复。",
+                 FT_SMALL, g_th.fg3, AL_LEFT);
+    }
+    else
+    {
+        float dw = g_detail.right - g_detail.left;
+        DrawText(rt, D2D1::RectF(g_detail.left + 16, g_detail.top + 8, g_detail.left + dw * 0.62f, g_detail.top + 32),
+                 f->name, FT_H2, g_th.fg, AL_LEFT);
+        std::wstring who = f->publisher.empty() ? f->source : (f->publisher + L" · " + f->source);
+        DrawText(rt, D2D1::RectF(g_detail.left + 16, g_detail.top + 58, g_detail.right - 200, g_detail.top + 80),
+                 f->backupOnly ? L"已被本工具移出，点「恢复启动」可以还原" : who, FT_TINY, g_th.fg3, AL_LEFT);
+        DrawText(rt, D2D1::RectF(g_detail.left + 16, g_detail.top + 30, g_detail.right - 200, g_detail.top + 56),
+                 f->descr, FT_SMALL, g_th.fg2, AL_LEFT);
+
+        // 右侧：建议标签 + 运行状态
+        std::wstring adv = AdviceWord(f->advice);
+        float aw = TextWidthOf(FT_SMALL, adv) + 28;
+        D2D1_RECT_F chip = D2D1::RectF(g_detail.right - aw - 16, g_detail.top + 12, g_detail.right - 16, g_detail.top + 40);
+        FillRRect(rt, chip, 14.0f, g_th.panel);
+        StrokeRRect(rt, chip, 14.0f, AdviceColor(f->advice));
+        DrawText(rt, chip, adv, FT_SMALL, AdviceColor(f->advice), AL_CENTER);
+
+        std::wstring st = f->backupOnly ? L"已移出" : (f->running ? L"当前正在运行" : L"当前未运行");
+        DrawText(rt, D2D1::RectF(g_detail.right - 200, g_detail.top + 46, g_detail.right - 16, g_detail.top + 68),
+                 st, FT_TINY, f->running ? g_th.ok : g_th.fg3, AL_RIGHT);
+    }
 
     // 底部
     std::wstring selText;
@@ -1276,6 +1548,7 @@ bool StartupClick(float x, float y, bool right)
             return true;
         }
         it.selected = !it.selected;
+        g_focusRow = idx;
         CountSel();
         return true;
     }
@@ -1333,6 +1606,7 @@ void StartupMove(float x, float y)
     int idx = RowAt(x, y, &onAction);
     if (idx >= 0)
     {
+        g_focusRow = idx;
         g_hoverRow = idx;
         if (onAction) g_hoverBtn = 100;
     }

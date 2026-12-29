@@ -199,7 +199,8 @@ static void ShowSettingsMenu()
             L"\n\n系统清理工具：启动项管理、磁盘占用分析、重复文件查找。\n"
             L"纯 Win32 + Direct2D 实现，单文件、无第三方库、无网络。\n\n"
             L"所有删除操作默认走回收站，可撤销。\n\n"
-            L"开源协议：MIT\n项目主页：gitee.com/shuyouliu/ah-san-system-cleanup";
+            L"开源协议：MIT\n项目主页：gitee.com/shuyouliu/ah-san-system-cleanup\n"
+            L"镜像仓库：github.com/shuyouliu/asancleanup";
         MessageBoxW(g_hwnd, msg.c_str(), L"关于", MB_OK | MB_ICONINFORMATION);
     }
 }

@@ -110,4 +110,5 @@ tools/                 开发期小工具（截图、点击、只读占用扫描
 
 MIT，见 [LICENSE](LICENSE)。
 
-项目主页：<https://gitee.com/shuyouliu/ah-san-system-cleanup>
+- 主仓库（Gitee）：<https://gitee.com/shuyouliu/ah-san-system-cleanup>
+- 镜像仓库（GitHub）：<https://github.com/shuyouliu/asancleanup>

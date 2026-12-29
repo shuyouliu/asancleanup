@@ -75,3 +75,38 @@ python tools/build_offline.py
 - `dead`：4xx/5xx，真的失效了，要改
 
 每天 22:00（UTC）由 `.github/workflows/link-check.yml` 自动跑一次。
+
+## 每日版本核查
+
+`.github/workflows/update-catalog.yml` 每天北京时间 05:00 跑一次：
+
+1. `update_versions.py` 查各软件最新版本，写回 `catalog.json`
+2. `check_links.py` 巡检全部官方链接
+3. `build_offline.py` 重建单文件离线版
+4. 有变化才提交（`chore(site): 每日版本核查 YYYY-MM-DD`），没变化不留空提交
+
+**能自动查到版本的，只有 GitHub 托管且有 Release 的项目**（当前 6 个：NanaZip、PowerToys、QuickLook、MPC-HC、Windows Terminal、PowerShell 7）。其余 127 个是官网下载页，页面大多由 JS 渲染，硬抓版本号不如人工可靠，所以脚本只做链接健康检查，不改版本字段。
+
+想给某个网站加自动版本，在它的条目里补两个字段即可：
+
+```json
+{ "id": "xxx", "ver_url": "https://example.com/download", "ver_re": "Version\\s+([0-9.]+)" }
+```
+
+`ver_url` 抓到的页面用 `ver_re` 提取第一个捕获组，写进 `ver`。
+
+在本机手动跑一次：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File site\tools\daily.ps1
+```
+
+想让它在本机也每天自动跑，注册一个计划任务（当前用户权限即可，不需要管理员）：
+
+```powershell
+schtasks /Create /TN "AsanSoftwareIndex" /SC DAILY /ST 09:00 /TR "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File D:\mywork\asancleanup\site\tools\daily.ps1"
+```
+
+删除：`schtasks /Delete /TN "AsanSoftwareIndex" /F`
+
+本站不会自动下载或安装任何软件，核查只更新"最新版本号"和链接状态。

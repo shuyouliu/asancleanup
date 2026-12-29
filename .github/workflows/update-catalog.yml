@@ -1,0 +1,42 @@
+name: Update catalog
+
+on:
+  schedule:
+    # UTC 21:00 = 北京时间 05:00，每天一次
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-catalog
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Look up latest versions
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 site/tools/update_versions.py
+          python3 site/tools/check_links.py
+
+      - name: Rebuild offline edition
+        run: python3 site/tools/build_offline.py
+
+      - name: Commit if changed
+        run: |
+          git config user.name "asan-index-bot"
+          git config user.email "shuyouliu@126.com"
+          git add site/catalog.json site/offline.html
+          if git diff --cached --quiet; then
+            echo "no changes"
+          else
+            git commit -m "chore(site): 每日版本核查 $(date -u +%F)"
+            git push
+          fi

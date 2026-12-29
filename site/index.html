@@ -49,6 +49,7 @@ kbd{background:#1b262c;border:1px solid var(--line);border-bottom-width:2px;bord
 .en{font-size:12px;color:var(--fg2)}
 .badge{font-size:11px;padding:2px 7px;border-radius:5px;border:1px solid var(--line);color:var(--fg2)}
 .badge.lic{color:#9fd8c6;border-color:#255a4a}
+.badge.ver{color:#8fc7ff;border-color:#2b4b66;font-family:Consolas,monospace}
 .note{font-size:13px;color:var(--fg2);margin-top:5px;line-height:1.5}
 .acts{display:flex;gap:8px;flex-shrink:0}
 .btn{font-size:12px;padding:7px 12px;border-radius:7px;border:1px solid var(--line);
@@ -201,6 +202,7 @@ function render() {
           (it.en ? '<span class="en">' + esc(it.en) + "</span>" : "") +
           '<span class="badge">' + esc(it.cat) + "</span>" +
           '<span class="badge lic">' + esc(it.license || "—") + "</span>" +
+          (it.ver ? '<span class="badge ver">v' + esc(it.ver) + "</span>" : "") +
         "</div>" +
         '<div class="note">' + esc(it.note || "") + "　<span style=\"color:#5f7079\">· " + esc(it.vendor || "") + "</span></div>" +
       "</div>" +
@@ -266,7 +268,8 @@ function boot(data) {
   if (data.meta) {
     document.getElementById("title").textContent = data.meta.title || "阿三软件源";
     document.getElementById("ver").textContent = "v" + (data.meta.version || "") + (data.meta.subtitle ? " · " + data.meta.subtitle : "");
-    document.getElementById("updated").textContent = "更新于 " + (data.meta.updated || "");
+    document.getElementById("updated").textContent =
+      (data.meta.checked ? "版本核查 " + data.meta.checked + " · " : "") + "更新于 " + (data.meta.updated || "");
     document.title = (data.meta.title || "阿三软件源") + " · 常用软件官方下载索引";
   }
   chips();

@@ -100,7 +100,7 @@ void ConfigLoad()
         else if (k == L"dupScope") g_cfg.dupScope = num();
         else if (k == L"dupSkipSys") g_cfg.dupSkipSys = num();
     }
-    if (g_cfg.page < 0 || g_cfg.page > 2) g_cfg.page = 0;
+    if (g_cfg.page < 0 || g_cfg.page > 3) g_cfg.page = 0;
     if (g_cfg.w < 900) g_cfg.w = 1320;
     if (g_cfg.h < 600) g_cfg.h = 840;
 }

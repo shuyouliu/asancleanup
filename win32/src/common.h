@@ -26,7 +26,7 @@
 // ------------------------------------------------------------------ 产品标识
 constexpr wchar_t kAppName[]    = L"阿三清理";
 constexpr wchar_t kAppSlug[]    = L"AsanCleanup";
-constexpr wchar_t kAppVersion[] = L"1.1.0";
+constexpr wchar_t kAppVersion[] = L"1.1.1";
 constexpr wchar_t kWndClass[]   = L"AsanCleanupWnd";
 
 constexpr int kSideW      = 212;   // 左侧导航栏宽（DIP）
@@ -254,6 +254,34 @@ float UiPageHeader(ID2D1RenderTarget* rt, const wchar_t* title, const std::wstri
 int  TextWidthOf(int fmt, const std::wstring& s);
 extern bool g_mouseInContent;
 
+// 操作记录（journal.cpp）
+// 每条记录落在 data\journal.tsv，用于「第二天回来看一眼」和「是不是反复」的判断
+struct JRec {
+    std::wstring ts;      // 2026-12-30 09:12:03
+    std::wstring action;  // 移出 / 恢复
+    std::wstring kind;    // 注册表 / 启动文件夹 / 计划任务 / 服务
+    std::wstring name;    // 项目显示名
+    std::wstring detail;  // 命令行或路径
+    std::wstring result;  // 失败原因；成功时为空
+    bool ok = true;
+};
+void JournalAdd(const std::wstring& action, const std::wstring& kind, const std::wstring& name,
+                const std::wstring& detail, bool ok, const std::wstring& err);
+void JournalLoad(std::vector<JRec>* out);
+std::wstring JournalKey(const std::wstring& kind, const std::wstring& name);
+int  JournalRemoveCount(const std::wstring& key);      // 这个项目被成功移出过几次
+std::wstring JournalLastRemove(const std::wstring& key);
+
+void JournalLayout();
+void JournalPaint(ID2D1RenderTarget* rt);
+void JournalActivate();
+void JournalMove(float x, float y);
+bool JournalWheel(float x, float y, int delta);
+bool JournalClick(float x, float y, bool right);
+bool JournalCaptured();
+void JournalDragTo(float x, float y);
+void JournalRelease(float x, float y);
+
 // 启动项（startup.cpp）
 void StartupScan();
 int  StartupPageCount();
@@ -269,6 +297,8 @@ void StartupTick();
 bool StartupCaptured();
 void StartupDragTo(float x, float y);
 void StartupRelease(float x, float y);
+int  StartupRecurCount();                 // 移出过、现在又出现的项数
+std::wstring StartupRecurNames(int maxN); // 上面这些项的名字，逗号分隔
 
 // 磁盘（disk.cpp）
 void DiskLayout();

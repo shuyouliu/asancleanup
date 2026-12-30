@@ -12,6 +12,18 @@
 // ------------------------------------------------------------------ 数据
 enum { SK_RUN = 0, SK_FOLDER, SK_TASK, SK_SERVICE };
 
+// 与操作记录里的「类型」列保持同一套叫法，才能对上账
+static const wchar_t* KindCn(int kind)
+{
+    switch (kind)
+    {
+    case SK_FOLDER:  return L"启动文件夹";
+    case SK_TASK:    return L"计划任务";
+    case SK_SERVICE: return L"服务";
+    }
+    return L"注册表";
+}
+
 struct SItem {
     std::wstring id;
     std::wstring name;
@@ -36,6 +48,7 @@ struct SItem {
     bool running   = false;      // 相关的进程/服务现在是否在跑
     std::wstring descr;          // 这是干什么的
     int  advice    = 0;          // 0 看需求 / 1 可移出 / 2 建议保留 / 3 系统级慎动
+    int  recurs    = 0;          // 被我们成功移出过几次，>0 且现在还在 = 又回来了
 };
 
 struct BRec {
@@ -733,15 +746,50 @@ void StartupScan()
 
     DescribeAll();
 
+    // 这个项目以前被我们移出过几次？>0 而现在又出现了，就是「又回来了」
+    for (auto& it : g_items)
+        it.recurs = JournalRemoveCount(JournalKey(KindCn(it.kind), it.name));
+
     g_selCount = 0;
     g_scroll = 0;
     g_focusRow = -1;
     wchar_t buf[256];
-    int invalid = 0;
-    for (auto& it : g_items) if (!it.exists) ++invalid;
-    swprintf(buf, 256, L"%d 项 · 其中 %d 项指向的文件已不存在", (int)g_items.size(), invalid);
+    int invalid = 0, recur = 0;
+    for (auto& it : g_items)
+    {
+        if (!it.exists) ++invalid;
+        if (it.recurs > 0 && !it.backupOnly) ++recur;
+    }
+    if (recur > 0)
+        swprintf(buf, 256, L"%d 项 · 失效 %d 项 · 又回来了 %d 项", (int)g_items.size(), invalid, recur);
+    else
+        swprintf(buf, 256, L"%d 项 · 其中 %d 项指向的文件已不存在", (int)g_items.size(), invalid);
     g_scanMsg = buf;
     BuildView();
+}
+
+// ------------------------------------------------------------------ 复发统计
+int StartupRecurCount()
+{
+    int n = 0;
+    for (auto& it : g_items)
+        if (it.recurs > 0 && !it.backupOnly) ++n;
+    return n;
+}
+
+std::wstring StartupRecurNames(int maxN)
+{
+    std::wstring s;
+    int n = 0;
+    for (auto& it : g_items)
+    {
+        if (it.recurs <= 0 || it.backupOnly) continue;
+        if (n >= maxN) { s += L" 等"; break; }
+        if (!s.empty()) s += L"、";
+        s += it.name;
+        ++n;
+    }
+    return s;
 }
 
 // ------------------------------------------------------------------ 过滤
@@ -889,7 +937,9 @@ static bool DisableItem(SItem& it, std::wstring* err)
         }
         DWORD start = 2, sz = sizeof(DWORD);
         RegQueryValueExW(k, L"Start", nullptr, nullptr, (BYTE*)&start, &sz);
-        DWORD off = 4;
+        // 改成「手动」而不是「禁用」：手动启动的服务随时能自己 sc start 起来，
+        // 禁用以后连手动都起不来，等哪天要用（比如连 PLC）还得先改回来。
+        DWORD off = 3;
         LONG s = RegSetValueExW(k, L"Start", 0, REG_DWORD, (BYTE*)&off, sizeof(off));
         RegCloseKey(k);
         if (s != ERROR_SUCCESS) { *err = L"修改服务启动类型失败：" + it.svcName; return false; }
@@ -974,6 +1024,21 @@ static bool RestoreItem(SItem& it, std::wstring* err)
 }
 
 // ------------------------------------------------------------------ 动作
+// 带记账的包装：不管成没成，都写一条到 data\journal.tsv
+static bool DisableItemLogged(SItem& it, std::wstring* err)
+{
+    bool ok = DisableItem(it, err);
+    JournalAdd(L"移出", KindCn(it.kind), it.name, it.cmd.empty() ? it.source : it.cmd, ok, *err);
+    return ok;
+}
+
+static bool RestoreItemLogged(SItem& it, std::wstring* err)
+{
+    bool ok = RestoreItem(it, err);
+    JournalAdd(L"恢复", KindCn(it.kind), it.name, it.cmd.empty() ? it.source : it.cmd, ok, *err);
+    return ok;
+}
+
 static void DoDisableSelected()
 {
     std::vector<int> idx;
@@ -981,8 +1046,9 @@ static void DoDisableSelected()
         if (g_items[i].selected && !g_items[i].backupOnly) idx.push_back(i);
     if (idx.empty()) { Toast(L"先勾选要移出的项目"); return; }
 
-    wchar_t q[256];
-    swprintf(q, 256, L"把 %d 项移出启动？\n\n注册表值、启动文件夹里的文件都会先备份到 data 目录，随时可以恢复。",
+    wchar_t q[512];
+    swprintf(q, 512, L"把 %d 项移出启动？\n\n注册表值、启动文件夹里的文件都会先备份到 data 目录，随时可以恢复。\n"
+                     L"服务会改成「手动启动」并停掉当前实例 —— 改服务必须管理员权限。",
              (int)idx.size());
     if (MessageBoxW(g_hwnd, q, L"确认移出启动", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
 
@@ -991,7 +1057,7 @@ static void DoDisableSelected()
     for (int i : idx)
     {
         std::wstring err;
-        if (DisableItem(g_items[i], &err)) ++okCount;
+        if (DisableItemLogged(g_items[i], &err)) ++okCount;
         else if (firstErr.empty()) firstErr = err;
     }
     StartupScan();
@@ -1003,6 +1069,24 @@ static void DoDisableSelected()
     }
     else
     {
+        // 权限不够是最常见的失败原因，而且 Toast 一闪就没了，容易被当成成功。
+        // 这里直接问一句，顺手把程序提权重开，再试一遍。
+        bool perm = firstErr.find(L"管理员") != std::wstring::npos ||
+                    firstErr.find(L"权限")   != std::wstring::npos;
+        if (perm && !IsAdmin())
+        {
+            wchar_t q[512];
+            swprintf(q, 512,
+                     L"成功 %d 项，失败 %d 项。\n\n失败原因：%ls\n\n"
+                     L"改动服务、计划任务和 HKLM 启动项都需要管理员权限。\n"
+                     L"现在以管理员身份重新打开，再试一次吗？（会保留当前选择）",
+                     okCount, (int)idx.size() - okCount, firstErr.c_str());
+            if (MessageBoxW(g_hwnd, q, L"需要管理员权限", MB_YESNO | MB_ICONWARNING) == IDYES)
+            {
+                RelaunchAsAdmin();
+                return;
+            }
+        }
         wchar_t t[512];
         swprintf(t, 512, L"成功 %d 项，失败 %d 项：%ls", okCount, (int)idx.size() - okCount, firstErr.c_str());
         Toast(t);
@@ -1025,7 +1109,7 @@ static void DoRestoreSelected()
     for (int i : idx)
     {
         std::wstring err;
-        if (RestoreItem(g_items[i], &err)) ++okCount;
+        if (RestoreItemLogged(g_items[i], &err)) ++okCount;
         else if (firstErr.empty()) firstErr = err;
     }
     StartupScan();
@@ -1037,6 +1121,21 @@ static void DoRestoreSelected()
     }
     else
     {
+        bool perm = firstErr.find(L"管理员") != std::wstring::npos ||
+                    firstErr.find(L"权限")   != std::wstring::npos;
+        if (perm && !IsAdmin())
+        {
+            wchar_t q[512];
+            swprintf(q, 512,
+                     L"成功 %d 项，失败 %d 项。\n\n失败原因：%ls\n\n"
+                     L"现在以管理员身份重新打开，再试一次吗？",
+                     okCount, (int)idx.size() - okCount, firstErr.c_str());
+            if (MessageBoxW(g_hwnd, q, L"需要管理员权限", MB_YESNO | MB_ICONWARNING) == IDYES)
+            {
+                RelaunchAsAdmin();
+                return;
+            }
+        }
         wchar_t t[512];
         swprintf(t, 512, L"成功 %d 项，失败 %d 项：%ls", okCount, (int)idx.size() - okCount, firstErr.c_str());
         Toast(t);
@@ -1105,7 +1204,7 @@ static void DoDeleteSelected()
         else
         {
             std::wstring err;
-            if (DisableItem(it, &err)) ++okCount;
+            if (DisableItemLogged(it, &err)) ++okCount;
         }
     }
     StartupScan();
@@ -1266,6 +1365,15 @@ static void PaintRow(ID2D1RenderTarget* rt, const SItem& it, const D2D1_RECT_F& 
                         : !it.exists  ? g_th.warn
                         : it.advice == 1 ? g_th.ok
                         : g_th.fg3;
+    // 移出去过、现在又在列表里 = 它自己又回来了，得让人一眼看到。
+    // 这一列只有 22% 宽，所以回来的时候把「看需求/可移出」让位给复发提示（颜色点还在）。
+    if (it.recurs > 0 && !it.backupOnly)
+    {
+        wchar_t rb[64];
+        swprintf(rb, 64, L"又回来了 %d 次 · %ls", it.recurs, status.c_str());
+        tag = rb;
+        tagCol = Rgb(240, 150, 70);
+    }
     DrawText(rt, D2D1::RectF(srcX, r.top + 25, srcX + srcW, r.top + 43), tag, FT_TINY, tagCol, AL_LEFT);
 
     float cmdX = srcX + srcW + 8;
@@ -1282,14 +1390,19 @@ static void PaintRow(ID2D1RenderTarget* rt, const SItem& it, const D2D1_RECT_F& 
 void StartupPaint(ID2D1RenderTarget* rt)
 {
     wchar_t head[512];
-    int invalid = 0, removed = 0;
+    int invalid = 0, removed = 0, recur = 0;
     for (auto& it : g_items)
     {
         if (!it.exists) ++invalid;
         if (it.backupOnly) ++removed;
+        if (it.recurs > 0 && !it.backupOnly) ++recur;
     }
-    swprintf(head, 512, L"共 %d 项 · 失效 %d · 已移出 %d · 已选 %d",
-             (int)g_items.size(), invalid, removed, g_selCount);
+    if (recur > 0)
+        swprintf(head, 512, L"共 %d 项 · 失效 %d · 已移出 %d · 又回来了 %d · 已选 %d",
+                 (int)g_items.size(), invalid, removed, recur, g_selCount);
+    else
+        swprintf(head, 512, L"共 %d 项 · 失效 %d · 已移出 %d · 已选 %d",
+                 (int)g_items.size(), invalid, removed, g_selCount);
 
     UiPageHeader(rt, L"启动项", head);
 
@@ -1374,8 +1487,18 @@ void StartupPaint(ID2D1RenderTarget* rt)
         DrawText(rt, D2D1::RectF(g_detail.left + 16, g_detail.top + 8, g_detail.left + dw * 0.62f, g_detail.top + 32),
                  f->name, FT_H2, g_th.fg, AL_LEFT);
         std::wstring who = f->publisher.empty() ? f->source : (f->publisher + L" · " + f->source);
+        if (f->recurs > 0 && !f->backupOnly)
+        {
+            // 同一项反复回来，说明有别的东西在把它写回去（安装包、自动更新、服务自愈）
+            wchar_t rb[160];
+            std::wstring last = JournalLastRemove(JournalKey(KindCn(f->kind), f->name));
+            swprintf(rb, 160, L"移出过 %d 次又回来了，上次移出：%ls —— 可能是软件自己在写回，建议在软件设置里关掉自启",
+                     f->recurs, last.empty() ? L"未知" : last.c_str());
+            who = rb;
+        }
         DrawText(rt, D2D1::RectF(g_detail.left + 16, g_detail.top + 58, g_detail.right - 200, g_detail.top + 80),
-                 f->backupOnly ? L"已被本工具移出，点「恢复启动」可以还原" : who, FT_TINY, g_th.fg3, AL_LEFT);
+                 f->backupOnly ? L"已被本工具移出，点「恢复启动」可以还原" : who, FT_TINY,
+                 (f->recurs > 0 && !f->backupOnly) ? Rgb(240, 150, 70) : g_th.fg3, AL_LEFT);
         DrawText(rt, D2D1::RectF(g_detail.left + 16, g_detail.top + 30, g_detail.right - 200, g_detail.top + 56),
                  f->descr, FT_SMALL, g_th.fg2, AL_LEFT);
 
@@ -1452,13 +1575,17 @@ static void ShowRowMenu(int viewIdx, float x, float y)
     {
         if (it.backupOnly) return;
         std::wstring err;
-        if (DisableItem(it, &err)) { StartupScan(); Toast(L"已移出，可在「已移出」里恢复"); }
-        else Toast(err);
+        if (DisableItemLogged(it, &err)) { StartupScan(); Toast(L"已移出，可在「已移出」里恢复"); }
+        else
+        {
+            StartupScan();
+            Toast(err);
+        }
     }
     else if (cmd == 2)
     {
         std::wstring err;
-        if (RestoreItem(it, &err)) { StartupScan(); Toast(L"已恢复启动"); }
+        if (RestoreItemLogged(it, &err)) { StartupScan(); Toast(L"已恢复启动"); }
         else Toast(err);
     }
     else if (cmd == 3)
@@ -1537,13 +1664,30 @@ bool StartupClick(float x, float y, bool right)
             std::wstring err;
             if (it.backupOnly)
             {
-                if (RestoreItem(it, &err)) { StartupScan(); Toast(L"已恢复启动"); }
-                else Toast(err);
+                if (RestoreItemLogged(it, &err)) { StartupScan(); Toast(L"已恢复启动"); }
+                else { StartupScan(); Toast(err); }
             }
             else
             {
-                if (DisableItem(it, &err)) { StartupScan(); Toast(L"已移出，可在「已移出」里恢复"); }
-                else Toast(err);
+                if (DisableItemLogged(it, &err)) { StartupScan(); Toast(L"已移出，可在「已移出」里恢复"); }
+                else
+                {
+                    StartupScan();
+                    // 行内按钮点完只弹 Toast，权限类失败会一闪而过，容易被当成成功
+                    bool perm = err.find(L"管理员") != std::wstring::npos ||
+                                err.find(L"权限")   != std::wstring::npos;
+                    if (perm && !IsAdmin())
+                    {
+                        std::wstring q = err + L"\n\n以管理员身份重新打开，再试一次吗？";
+                        if (MessageBoxW(g_hwnd, q.c_str(), L"需要管理员权限",
+                                        MB_YESNO | MB_ICONWARNING) == IDYES)
+                        {
+                            RelaunchAsAdmin();
+                            return true;
+                        }
+                    }
+                    Toast(err);
+                }
             }
             return true;
         }

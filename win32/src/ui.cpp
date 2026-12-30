@@ -11,7 +11,7 @@ std::wstring g_toast;
 DWORD        g_toastUntil = 0;
 bool         g_mouseInContent = false;
 
-static D2D1_RECT_F g_nav[3]{};
+static D2D1_RECT_F g_nav[4]{};
 static D2D1_RECT_F g_settingsBtn{};
 static D2D1_RECT_F g_adminBtn{};
 static int         g_navHover = -1;
@@ -19,10 +19,11 @@ static bool        g_settingsHover = false;
 static bool        g_adminHover = false;
 
 struct NavDef { const wchar_t* label; const wchar_t* glyph; const wchar_t* desc; };
-static const NavDef kNav[3] = {
+static const NavDef kNav[4] = {
     { L"启动项",   L"\uE945", L"谁在开机时自动跑" },
     { L"磁盘空间", L"\uEDA2", L"哪块最占地方" },
     { L"重复文件", L"\uE8C8", L"同样的东西存了几份" },
+    { L"操作记录", L"\uE7C3", L"动过什么、有没有回来" },
 };
 
 void Toast(const std::wstring& s)
@@ -60,13 +61,14 @@ void SidebarLayout()
 {
     float x = 20.0f;
     float w = (float)kSideW - 40.0f;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
     {
         float y = 118.0f + i * 48.0f;
         g_nav[i] = D2D1::RectF(10.0f, y, (float)kSideW - 10.0f, y + 44.0f);
     }
     g_settingsBtn = D2D1::RectF(10.0f, g_winH - 50.0f, (float)kSideW - 10.0f, g_winH - 14.0f);
-    g_adminBtn = D2D1::RectF(x, g_winH - 108.0f, x + w, g_winH - 78.0f);
+    // 和「普通权限」卡片里的两行文字错开：标题 -158~-138，说明 -136~-116，按钮 -110~-76
+    g_adminBtn = D2D1::RectF(20.0f, g_winH - 110.0f, (float)kSideW - 20.0f, g_winH - 76.0f);
 }
 
 void SidebarPaint(ID2D1RenderTarget* rt)
@@ -84,7 +86,7 @@ void SidebarPaint(ID2D1RenderTarget* rt)
     DrawLine(rt, 20, 82, (float)kSideW - 20, 82, g_th.lineSoft);
     DrawText(rt, D2D1::RectF(22, 90, 200, 108), L"清理", FT_TINY, g_th.fg3, AL_LEFT);
 
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
     {
         bool on = (g_page == i);
         D2D1_RECT_F r = g_nav[i];
@@ -105,14 +107,14 @@ void SidebarPaint(ID2D1RenderTarget* rt)
 
     // 底部：权限状态 + 设置
     bool admin = IsAdmin();
-    D2D1_RECT_F card = D2D1::RectF(10, g_winH - 128, (float)kSideW - 10, g_winH - 66);
+    D2D1_RECT_F card = D2D1::RectF(10, g_winH - 160, (float)kSideW - 10, g_winH - 62);
     FillRRect(rt, card, 10.0f, g_th.panel);
     D2D1_COLOR_F dot = admin ? g_th.ok : g_th.warn;
-    FillRRect(rt, D2D1::RectF(22, g_winH - 108, 30, g_winH - 100), 4.0f, dot);
-    DrawText(rt, D2D1::RectF(38, g_winH - 114, (float)kSideW - 16, g_winH - 94),
+    FillRRect(rt, D2D1::RectF(22, g_winH - 152, 30, g_winH - 144), 4.0f, dot);
+    DrawText(rt, D2D1::RectF(38, g_winH - 158, (float)kSideW - 16, g_winH - 138),
              admin ? L"管理员权限" : L"普通权限", FT_SMALLB, admin ? g_th.ok : g_th.warn, AL_LEFT);
-    DrawText(rt, D2D1::RectF(38, g_winH - 96, (float)kSideW - 16, g_winH - 78),
-             admin ? L"可清理全部项目" : L"部分项目需提权", FT_TINY, g_th.fg3, AL_LEFT);
+    DrawText(rt, D2D1::RectF(22, g_winH - 136, (float)kSideW - 16, g_winH - 116),
+             admin ? L"可清理全部项目" : L"服务、计划任务需提权", FT_TINY, g_th.fg3, AL_LEFT);
     if (!admin)
     {
         UiBtn b;
@@ -136,7 +138,7 @@ void SidebarHover(float x, float y)
     g_navHover = -1;
     g_settingsHover = false;
     g_adminHover = false;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
         if (InRect(g_nav[i], x, y)) g_navHover = i;
     if (InRect(g_settingsBtn, x, y)) g_settingsHover = true;
     if (!IsAdmin() && InRect(g_adminBtn, x, y)) g_adminHover = true;
@@ -159,7 +161,7 @@ void SidebarLeaveHover()
 
 void SetPage(int page)
 {
-    if (page < 0 || page > 2 || page == g_page) return;
+    if (page < 0 || page > 3 || page == g_page) return;
     PageDeactivate();
     g_page = page;
     g_cfg.page = page;
@@ -207,7 +209,7 @@ static void ShowSettingsMenu()
 
 bool SidebarClick(float x, float y)
 {
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
     {
         if (InRect(g_nav[i], x, y)) { SetPage(i); return true; }
     }
@@ -233,7 +235,8 @@ void PageLayout()
     {
     case 0: StartupLayout(); break;
     case 1: DiskLayout(); break;
-    default: DupLayout(); break;
+    case 2: DupLayout(); break;
+    default: JournalLayout(); break;
     }
 }
 
@@ -243,7 +246,8 @@ void PagePaint(ID2D1RenderTarget* rt)
     {
     case 0: StartupPaint(rt); break;
     case 1: DiskPaint(rt); break;
-    default: DupPaint(rt); break;
+    case 2: DupPaint(rt); break;
+    default: JournalPaint(rt); break;
     }
 }
 
@@ -253,7 +257,8 @@ bool PageClick(float x, float y, bool right)
     {
     case 0: return StartupClick(x, y, right);
     case 1: return DiskClick(x, y, right);
-    default: return DupClick(x, y, right);
+    case 2: return DupClick(x, y, right);
+    default: return JournalClick(x, y, right);
     }
 }
 
@@ -263,7 +268,8 @@ bool PageDblClick(float x, float y)
     {
     case 0: return StartupDblClick(x, y);
     case 1: return DiskDblClick(x, y);
-    default: return DupDblClick(x, y);
+    case 2: return DupDblClick(x, y);
+    default: return false;
     }
 }
 
@@ -273,7 +279,8 @@ void PageMove(float x, float y)
     {
     case 0: StartupMove(x, y); break;
     case 1: DiskMove(x, y); break;
-    default: DupMove(x, y); break;
+    case 2: DupMove(x, y); break;
+    default: JournalMove(x, y); break;
     }
 }
 
@@ -283,7 +290,8 @@ bool PageWheel(float x, float y, int delta)
     {
     case 0: return StartupWheel(x, y, delta);
     case 1: return DiskWheel(x, y, delta);
-    default: return DupWheel(x, y, delta);
+    case 2: return DupWheel(x, y, delta);
+    default: return JournalWheel(x, y, delta);
     }
 }
 
@@ -293,7 +301,8 @@ bool PageKey(int vk, bool ctrl, bool shift)
     {
     case 0: return StartupKey(vk, ctrl, shift);
     case 1: return DiskKey(vk, ctrl, shift);
-    default: return DupKey(vk, ctrl, shift);
+    case 2: return DupKey(vk, ctrl, shift);
+    default: return false;
     }
 }
 
@@ -311,7 +320,8 @@ void PageActivate()
     {
     case 0: StartupActivate(); break;
     case 1: DiskActivate(); break;
-    default: DupActivate(); break;
+    case 2: DupActivate(); break;
+    default: JournalActivate(); break;
     }
 }
 
@@ -331,7 +341,8 @@ bool PageCaptured()
     {
     case 0: return StartupCaptured();
     case 1: return DiskCaptured();
-    default: return DupCaptured();
+    case 2: return DupCaptured();
+    default: return JournalCaptured();
     }
 }
 
@@ -341,7 +352,8 @@ void PageDragTo(float x, float y)
     {
     case 0: StartupDragTo(x, y); break;
     case 1: DiskDragTo(x, y); break;
-    default: DupDragTo(x, y); break;
+    case 2: DupDragTo(x, y); break;
+    default: JournalDragTo(x, y); break;
     }
 }
 
@@ -351,7 +363,8 @@ void PageRelease(float x, float y)
     {
     case 0: StartupRelease(x, y); break;
     case 1: DiskRelease(x, y); break;
-    default: DupRelease(x, y); break;
+    case 2: DupRelease(x, y); break;
+    default: JournalRelease(x, y); break;
     }
 }
 
@@ -362,6 +375,7 @@ void PageLeave()
     {
     case 0: StartupMove(-1000.0f, -1000.0f); break;
     case 1: DiskMove(-1000.0f, -1000.0f); break;
-    default: DupMove(-1000.0f, -1000.0f); break;
+    case 2: DupMove(-1000.0f, -1000.0f); break;
+    default: JournalMove(-1000.0f, -1000.0f); break;
     }
 }

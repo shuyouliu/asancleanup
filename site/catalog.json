@@ -1,5 +1,5 @@
 {
-  "meta": {"title": "阿三软件源", "subtitle": "只收录官方下载地址，不托管任何安装包", "updated": "2026-12-29", "version": "1.0.0", "checked": "2027-01-01"},
+  "meta": {"title": "阿三软件源", "subtitle": "只收录官方下载地址，不托管任何安装包", "updated": "2026-12-29", "version": "1.0.0", "checked": "2027-01-02"},
   "items": [
     {"id": "chrome", "name": "Chrome", "en": "Google Chrome", "cat": "浏览器", "vendor": "Google", "official": "https://www.google.com/chrome/", "dl": "https://www.google.com/chrome/", "license": "免费", "alias": "chrome guge liulanqi 谷歌浏览器 gg", "note": "国内需自备网络环境访问官网"},
     {"id": "edge", "name": "Edge", "en": "Microsoft Edge", "cat": "浏览器", "vendor": "Microsoft", "official": "https://www.microsoft.com/edge", "dl": "https://www.microsoft.com/edge/download", "license": "免费", "alias": "edge weiruan liulanqi", "note": "Win10/11 自带，重装可从这里下"},
